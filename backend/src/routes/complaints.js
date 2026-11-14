@@ -7,6 +7,7 @@ const { limiter } = require("../middlewares/rateLimit");
 const limiteDepots = limiter(parseInt(process.env.RATE_LIMIT_MAX || "5", 10), 3600);
 const { deposerAvecIncident, insererSimple } = require("../services/incidents");
 const { classer } = require("../services/classifieur");
+const { estimerUrgenceDetaillee } = require("../services/urgence");
 const router = express.Router();
 router.use(authRequired); // toutes les routes ci-dessous exigent une connexion
 
@@ -112,7 +113,7 @@ router.post("/", limiteDepots, async (req, res) => {
       location: { type: "Point", coordinates: coordonnees },
       localisationApproximative: approximative,
       quartier: "Non précisé",
-      urgence: estimerUrgence(title + " " + description, categorieFinale),
+      urgence: estimerUrgenceDetaillee(title + " " + description, categorieFinale),
       classificationIA: classificationIA,
       statut: "en_attente",
       nbSignalements: 1,
