@@ -560,21 +560,18 @@ if (adminTableBody) {
         }
 
         try {
-            const reclamations = await recupererToutesLesReclamations(
-                "/complaints",
-                token
+            const reponse = await fetch(
+                `${API_URL}/complaints?page=1&limit=50&vraies=1&tri=recentes`,
+                { headers: { Authorization: `Bearer ${token}` } }
             );
+            const donnees = await lireReponse(reponse);
+            const reclamations = Array.isArray(donnees.items) ? donnees.items : [];
+            const compteurs = donnees.counts || {};
 
-            const total = reclamations.length;
-            const enAttente = reclamations.filter(
-                r => r.status === "en_attente"
-            ).length;
-            const enCours = reclamations.filter(
-                r => r.status === "en_cours"
-            ).length;
-            const resolues = reclamations.filter(
-                r => r.status === "resolue"
-            ).length;
+            const total = Number(compteurs.total) || 0;
+            const enAttente = Number(compteurs.en_attente) || 0;
+            const enCours = Number(compteurs.en_cours) || 0;
+            const resolues = Number(compteurs.resolue) || 0;
 
             document.getElementById("adminTotal").textContent = total;
             document.getElementById("adminPending").textContent = enAttente;
@@ -596,7 +593,7 @@ if (adminTableBody) {
                 const ligne = document.createElement("tr");
 
                 // Le Backend ne retourne pas encore le nom du citoyen.
-                ligne.appendChild(creerCellule("Non renseigné"));
+                ligne.appendChild(creerCellule(reclamation.citizen || "Non renseign\u00e9"));
                 ligne.appendChild(creerCellule(reclamation.title));
                 ligne.appendChild(
                     creerCellule(libelleCategorie(reclamation.category))
@@ -639,4 +636,3 @@ if (adminLogout) {
         supprimerSession();
     });
 }
-EOF

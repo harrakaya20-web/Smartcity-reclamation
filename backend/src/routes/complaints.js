@@ -161,22 +161,46 @@ router.get("/", requireRole("admin"), async (req, res) => {
     if (!filtreValide(req.query.category, CATEGORIES))
       return res.status(400).json({ erreur: "Catégorie invalide" });
     const { page, limit, skip } = pagination(req.query);
-    const filtre = {};
+
+    // vraies=1 : ignore les réclamations de test (champ seed)
+    const base = {};
+    if (req.query.vraies === "1") base.seed = { $ne: true };
+    const filtre = Object.assign({}, base);
     if (req.query.status) filtre.statut = req.query.status;
     if (req.query.category) filtre.categorie = req.query.category;
+    const tri = req.query.tri === "recentes" ? { createdAt: -1 } : { "urgence.score": -1, createdAt: -1 };
 
-    const col = getDB().collection("complaints");
-    const [items, total] = await Promise.all([
-      col.find(filtre).sort({ "urgence.score": -1, createdAt: -1 }).skip(skip).limit(limit).toArray(),
-      col.countDocuments(filtre)
+    const db = getDB();
+    const col = db.collection("complaints");
+    const [items, total, nAttente, nCours, nResolues] = await Promise.all([
+      col.find(filtre).sort(tri).skip(skip).limit(limit).toArray(),
+      col.countDocuments(filtre),
+      col.countDocuments(Object.assign({}, base, { statut: "en_attente" })),
+      col.countDocuments(Object.assign({}, base, { statut: "en_cours" })),
+      col.countDocuments(Object.assign({}, base, { statut: "resolue" }))
     ]);
-    res.json({ page: page, limit: limit, total: total, items: items.map(formater) });
+
+    // Nom des citoyens : une seule requête pour toute la page
+    const ids = Array.from(new Set(items.map(function (c) { return String(c.citizenId); })))
+      .map(function (i) { return new ObjectId(i); });
+    const users = ids.length
+      ? await db.collection("users").find({ _id: { $in: ids } }, { projection: { nom: 1 } }).toArray()
+      : [];
+    const noms = {};
+    users.forEach(function (u) { noms[String(u._id)] = u.nom; });
+
+    res.json({
+      page: page, limit: limit, total: total,
+      counts: { total: nAttente + nCours + nResolues, en_attente: nAttente, en_cours: nCours, resolue: nResolues },
+      items: items.map(function (c) {
+        return Object.assign(formater(c), { citizen: noms[String(c.citizenId)] || null });
+      })
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ erreur: "Erreur serveur" });
   }
 });
-
 // PATCH /api/complaints/:id/status : changer le statut (administrateur)
 router.patch("/:id/status", requireRole("admin"), async (req, res) => {
   try {
