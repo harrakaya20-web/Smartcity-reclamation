@@ -1,5 +1,5 @@
 // =====================================================================
-// SmartCity - requetes_metier.js  (22 requetes MongoDB)
+// SmartCity - requetes_metier.js  (24 requetes MongoDB)
 // A lancer APRES donnees_test.js :
 //   mongosh "mongodb://localhost:27017/?directConnection=true" --file requetes_metier.js
 // =====================================================================
@@ -187,4 +187,16 @@ titre("Q22 [Admin - droits] comptes par role, sans jamais exposer le hachage du 
 show(d.users.aggregate([{ $group: { _id: "$role", comptes: { $sum: 1 } } }, { $sort: { comptes: -1 } }]));
 show(d.users.find({ role: "admin" }, { passwordHash: 0, phone: 0 }));
 
-print("\nFin : 22 requetes executees.");
+titre("Q23 [Citoyen - mes reclamations] find + projection + tri + pagination (index citizenId + createdAt)");
+show(d.complaints.find({ citizenId: citoyen._id },
+  { titre: 1, statut: 1, "urgence.niveau": 1, createdAt: 1, _id: 0 }).sort({ createdAt: -1 }).skip(0).limit(5));
+
+titre("Q24 [Visiteur - creer un compte] insertOne + validation + index unique sur l'email, puis nettoyage");
+const nouveau = { nom: "Nouveau Citoyen", email: "nouveau@demo.ma", phone: "0600000099",
+  passwordHash: admin.passwordHash, role: "citoyen", createdAt: new Date() };
+printjson(d.users.insertOne(nouveau).acknowledged);
+try { d.users.insertOne({ ...nouveau, _id: new ObjectId() }); }
+catch (e) { print("Refuse : email deja utilise (code " + e.code + ")"); }
+printjson(d.users.deleteOne({ email: "nouveau@demo.ma" }));
+
+print("\nFin : 24 requetes executees.");
