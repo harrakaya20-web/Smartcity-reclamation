@@ -1,5 +1,5 @@
 // =====================================================================
-// SmartCity - requetes_metier.js  (21 requetes MongoDB)
+// SmartCity - requetes_metier.js  (22 requetes MongoDB)
 // A lancer APRES donnees_test.js :
 //   mongosh "mongodb://localhost:27017/?directConnection=true" --file requetes_metier.js
 // =====================================================================
@@ -18,35 +18,40 @@ const incOuvert = d.incidents.findOne({ statut: "en_cours" });
 titre("Q1 [Citoyen - deposer une reclamation] insertOne");
 const r1 = d.complaints.insertOne({
   citizenId: citoyen._id, incidentId: incOuvert._id, titre: "Lampadaire cassé devant l'école",
-  description: "Le lampadaire est éteint depuis une semaine, la rue est dangereuse le soir.",
-  categorie: "eclairage", statut: "en_attente",
-  urgence: { score: NumberInt(58), niveau: "moyen", brut: 58, raisons: ["zone à forte fréquentation"] },
+  description: "Le lampadaire est éteint depuis une semaine, la rue est dangereuse le soir pour les enfants.",
+  categorie: "eclairage", photos: [], locationTexte: "Quartier " + incOuvert.quartier,
+  location: incOuvert.location, localisationApproximative: false, quartier: incOuvert.quartier,
+  urgence: { score: NumberInt(8), niveau: "haute", brut: NumberInt(8), raisons: [
+    { type: "base", libelle: "Niveau de départ", detail: "toute réclamation", points: 3 },
+    { type: "categorie", libelle: "Catégorie sensible", detail: "eclairage", points: 1 },
+    { type: "lieu_sensible", libelle: "Lieu sensible", detail: "ecole", points: 2 },
+    { type: "anciennete", libelle: "Problème ancien", detail: "depuis une semaine", points: 1 },
+    { type: "personnes_vulnerables", libelle: "Personnes vulnérables", detail: "enfants", points: 1 } ] },
   classificationIA: { categorie: "eclairage", confiance: 0.91, desaccord: false, corrigee: false, categorieChoisie: "eclairage" },
-  location: incOuvert.location, locationTexte: "Quartier " + incOuvert.quartier, localisationApproximative: false,
-  quartier: incOuvert.quartier, nbSignalements: NumberInt(1),
-  historique: [{ statut: "en_attente", date: new Date(), par: "systeme" }], photos: [], createdAt: new Date()
+  statut: "en_attente", nbSignalements: NumberInt(1),
+  historique: [{ statut: "en_attente", date: new Date(), par: "systeme" }],
+  evaluation: null, createdAt: new Date(), resolvedAt: null
 });
 printjson(r1);
 
-titre("Q2 [Systeme - notifier] insertMany");
-printjson(d.notifications.insertMany([
-  { userId: citoyen._id, incidentId: incOuvert._id, type: "changement_statut", message: "TEST - prise en charge", lu: false, createdAt: new Date() },
-  { userId: citoyen._id, incidentId: incOuvert._id, type: "changement_statut", message: "TEST - technicien affecté", lu: false, createdAt: new Date() }
-]).insertedIds);
+titre("Q2 [Systeme - notifier] insertMany : deux citoyens a prevenir");
+printjson(d.notifications.insertMany(incOuvert.citoyens.slice(0, 2).map(uid => ({
+  userId: uid, incidentId: incOuvert._id, type: "INCIDENT_RESOLU",
+  message: "TEST - le problème que vous avez signalé est résolu.", lu: false, createdAt: new Date() }))).insertedIds);
 
 titre("Q3 [Admin - prendre en charge] updateOne ($set + $push)");
 printjson(d.complaints.updateOne({ _id: r1.insertedId },
-  { $set: { statut: "en_cours" }, $push: { historique: { statut: "en_cours", date: new Date(), par: "admin" } } }));
+  { $set: { statut: "en_cours" }, $push: { historique: { statut: "en_cours", date: new Date(), par: admin._id.toString() } } }));
 
 titre("Q4 [Citoyen - lire ses notifications] updateMany ($set)");
-printjson(d.notifications.updateMany({ userId: citoyen._id, lu: false }, { $set: { lu: true } }));
+printjson(d.notifications.updateMany({ incidentId: incOuvert._id, lu: false, message: /^TEST/ }, { $set: { lu: true } }));
 
 titre("Q5 [Systeme - doublon detecte] updateOne ($inc + $addToSet)");
 printjson(d.incidents.updateOne({ _id: incOuvert._id },
-  { $inc: { nbSignalements: 1 }, $addToSet: { citoyens: citoyen._id } }));
+  { $inc: { nbSignalements: 1, priorite: 3 }, $addToSet: { citoyens: citoyen._id } }));
 
 titre("Q6 [Systeme - nettoyage] deleteOne");
-printjson(d.notifications.deleteOne({ lu: true, message: /^TEST - prise/ }));
+printjson(d.notifications.deleteOne({ lu: true, message: /^TEST/ }));
 printjson(d.complaints.deleteOne({ _id: r1.insertedId }));
 
 // ---------------------------------------------------------------------
@@ -55,44 +60,50 @@ printjson(d.complaints.deleteOne({ _id: r1.insertedId }));
 titre("Q7 [Admin - reclamations a traiter] $and/$or/$in/$gte + projection + tri + limite");
 show(d.complaints.find(
   { $and: [ { categorie: { $in: ["route", "eclairage"] } }, { statut: { $ne: "resolue" } },
-            { $or: [{ "urgence.score": { $gte: 60 } }, { nbSignalements: { $gte: 2 } }] } ] },
+            { $or: [{ "urgence.score": { $gte: 8 } }, { nbSignalements: { $gte: 2 } }] } ] },
   { titre: 1, quartier: 1, categorie: 1, "urgence.score": 1, _id: 0 }
 ).sort({ "urgence.score": -1 }).limit(5));
 
-titre("Q8 [Admin - rechercher par mot-cle] $regex");
-show(d.complaints.find({ $or: [{ titre: /déchet|poubelle/i }, { description: /déchet|poubelle/i }] },
-  { titre: 1, quartier: 1, statut: 1, _id: 0 }).limit(5));
+titre("Q8 [Admin - rechercher par mot-cle] recherche plein texte ($text, index francais)");
+show(d.complaints.find({ $text: { $search: "déchets poubelles" } },
+  { titre: 1, quartier: 1, statut: 1, score: { $meta: "textScore" }, _id: 0 }).sort({ score: { $meta: "textScore" } }).limit(5));
 
 titre("Q9 [Admin - 5 incidents prioritaires non resolus]");
 show(d.incidents.find({ statut: { $in: ["en_attente", "en_cours"] } },
   { titre: 1, quartier: 1, statut: 1, priorite: 1, _id: 0 }).sort({ priorite: -1 }).limit(5));
 
-titre("Q10 [Citoyen - incidents proches de moi] $near (2dsphere, rayon 2 km autour de Gueliz)");
-show(d.incidents.find({ location: { $near: { $geometry: { type: "Point", coordinates: [-8.0127, 31.6340] }, $maxDistance: 2000 } } },
-  { titre: 1, quartier: 1, statut: 1, _id: 0 }).limit(5));
+titre("Q10 [Systeme - detection de doublon] $geoNear : incident ouvert de meme categorie a moins de 60 m");
+const ref = d.incidents.findOne({ statut: { $ne: "resolue" } });
+show(d.incidents.aggregate([
+  { $geoNear: { near: { type: "Point", coordinates: [ref.location.coordinates[0] + 0.0003, ref.location.coordinates[1]] },
+      distanceField: "distanceM", maxDistance: 60, spherical: true,
+      query: { categorie: ref.categorie, statut: { $ne: "resolue" } } } },
+  { $project: { _id: 0, titre: 1, categorie: 1, quartier: 1, statut: 1, distanceM: { $round: ["$distanceM", 1] } } },
+  { $limit: 1 }]));
 
 // ---------------------------------------------------------------------
 // C. DOCUMENTS IMBRIQUES ET TABLEAUX
 // ---------------------------------------------------------------------
-titre("Q11 [Admin - controle IA] sous-documents : classifications corrigees par le citoyen");
-show(d.complaints.find({ "classificationIA.desaccord": true, "classificationIA.confiance": { $gte: 0.6 } },
-  { titre: 1, "urgence.niveau": 1, "classificationIA.categorie": 1, "classificationIA.categorieChoisie": 1, _id: 0 }));
+titre("Q11 [Admin - controle IA] sous-documents : desaccords entre l'IA et le citoyen");
+show(d.complaints.find({ "classificationIA.desaccord": true },
+  { titre: 1, "urgence.niveau": 1, "classificationIA.categorie": 1, "classificationIA.categorieChoisie": 1, "classificationIA.confiance": 1, _id: 0 }).limit(5));
 
-titre("Q12 [Admin - suivi] $elemMatch sur historique : prises en charge par un admin");
-show(d.complaints.find({ historique: { $elemMatch: { statut: "en_cours", par: "admin" } } },
+titre("Q12 [Admin - suivi] $elemMatch sur historique : reclamations prises en charge par un administrateur");
+show(d.complaints.find({ historique: { $elemMatch: { statut: "en_cours", par: { $ne: "systeme" } } } },
   { titre: 1, statut: 1, _id: 0 }).limit(5));
 
-titre("Q13 [Admin - tracabilite] mise a jour dans un tableau (arrayFilters + $push)");
-printjson(d.complaints.updateOne({ "historique.par": "systeme", statut: "en_cours" },
-  { $set: { "historique.$[h].par": "agent_terrain" }, $push: { photos: "photo_intervention.jpg" } },
-  { arrayFilters: [{ "h.statut": "en_cours", "h.par": "systeme" }] }));
+titre("Q13 [Admin - tracabilite] mise a jour dans un tableau : commentaire sur l'etape en_cours + $push photos");
+const cible = d.complaints.findOne({ statut: "en_cours" });
+printjson(d.complaints.updateOne({ _id: cible._id, "historique.statut": "en_cours" },
+  { $set: { "historique.$.commentaire": "Équipe voirie prévenue" }, $push: { photos: "photo_intervention.jpg" } }));
+show(d.complaints.find({ _id: cible._id }, { titre: 1, historique: 1, photos: 1, _id: 0 }));
 
 // ---------------------------------------------------------------------
 // D. RELATIONS ($lookup)
 // ---------------------------------------------------------------------
 titre("Q14 [Admin - qui a signale quoi] $lookup reclamations -> users");
 show(d.complaints.aggregate([
-  { $match: { "urgence.niveau": { $in: ["eleve", "critique"] }, statut: { $ne: "resolue" } } },
+  { $match: { "urgence.niveau": "haute", statut: { $ne: "resolue" } } },
   { $lookup: { from: "users", localField: "citizenId", foreignField: "_id", as: "citoyen" } },
   { $unwind: "$citoyen" },
   { $project: { _id: 0, titre: 1, quartier: 1, "urgence.score": 1, citoyen: "$citoyen.nom" } },
@@ -134,13 +145,13 @@ show(d.incidents.aggregate([
   { $lookup: { from: "users", localField: "_id", foreignField: "_id", as: "u" } },
   { $project: { _id: 0, citoyen: { $first: "$u.nom" }, incidentsSignales: 1 } }]));
 
-titre("Q19 [Admin - qualite de l'IA] taux de desaccord de la classification automatique");
+titre("Q19 [Admin - qualite de l'IA] taux de desaccord entre l'IA et le citoyen");
 show(d.complaints.aggregate([
   { $group: { _id: null, total: { $sum: 1 },
       desaccords: { $sum: { $cond: ["$classificationIA.desaccord", 1, 0] } },
       confianceMoyenne: { $avg: "$classificationIA.confiance" } } },
   { $project: { _id: 0, total: 1, desaccords: 1,
-      precisionPct: { $round: [{ $multiply: [{ $subtract: [1, { $divide: ["$desaccords", "$total"] }] }, 100] }, 1] },
+      tauxDesaccordPct: { $round: [{ $multiply: [{ $divide: ["$desaccords", "$total"] }, 100] }, 1] },
       confianceMoyenne: { $round: ["$confianceMoyenne", 2] } } }]));
 
 // ---------------------------------------------------------------------
@@ -164,13 +175,16 @@ print("APRES index :"); printjson(stats(d.complaints_perf.find(filtre).sort({ cr
 // ---------------------------------------------------------------------
 // G. SECURITE ET JOURNALISATION
 // ---------------------------------------------------------------------
-titre("Q21 [Admin - securite] comptes avec au moins 3 connexions echouees + roles");
+titre("Q21 [Admin - journalisation] activite par citoyen dans le journal events (creations et signalements ajoutes)");
 show(d.events.aggregate([
-  { $match: { type: "connexion_echouee" } },
-  { $group: { _id: "$citizenId", echecs: { $sum: 1 }, derniere: { $max: "$at" } } },
-  { $match: { echecs: { $gte: 3 } } },
+  { $match: { type: { $in: ["INCIDENT_CREE", "SIGNALEMENT_AJOUTE"] } } },
+  { $group: { _id: "$citizenId", actions: { $sum: 1 }, derniere: { $max: "$at" } } },
+  { $sort: { actions: -1, derniere: -1 } }, { $limit: 5 },
   { $lookup: { from: "users", localField: "_id", foreignField: "_id", as: "u" } },
-  { $project: { _id: 0, compte: { $first: "$u.email" }, role: { $first: "$u.role" }, echecs: 1, derniere: 1 } },
-  { $sort: { echecs: -1 } }]));
+  { $project: { _id: 0, compte: { $first: "$u.email" }, role: { $first: "$u.role" }, actions: 1, derniere: 1 } }]));
 
-print("\nFin : 21 requetes executees.");
+titre("Q22 [Admin - droits] comptes par role, sans jamais exposer le hachage du mot de passe");
+show(d.users.aggregate([{ $group: { _id: "$role", comptes: { $sum: 1 } } }, { $sort: { comptes: -1 } }]));
+show(d.users.find({ role: "admin" }, { passwordHash: 0, phone: 0 }));
+
+print("\nFin : 22 requetes executees.");

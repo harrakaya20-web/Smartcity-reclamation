@@ -36,31 +36,34 @@ demo.createCollection("incidents", {
 demo.createCollection("complaints", {
   validator: { $jsonSchema: {
     bsonType: "object",
-    required: ["citizenId", "titre", "description", "categorie", "statut", "createdAt"],
+    required: ["citizenId", "titre", "description", "categorie", "location", "statut", "createdAt"],
     properties: {
+      titre: { bsonType: "string", minLength: 5 },
       categorie: { enum: ["route", "eclairage", "proprete", "autre"] },
       statut: { enum: ["en_attente", "en_cours", "resolue"] },
       urgence: { bsonType: "object", properties: {
-        score: { bsonType: "int", minimum: 0, maximum: 100 },
-        niveau: { enum: ["faible", "moyen", "eleve", "critique"] } } },
-      evaluation: { bsonType: "object", properties: {
+        score: { bsonType: "int", minimum: 1, maximum: 10 },
+        niveau: { enum: ["basse", "moyenne", "haute"] } } },
+      evaluation: { bsonType: ["object", "null"], properties: {
         note: { bsonType: "int", minimum: 1, maximum: 5 } } }
     } } }
 });
 demo.createCollection("notifications");
 demo.createCollection("events");
 
-// ---------- 2. Index prevus en conception ----------
-demo.users.createIndex({ email: 1 }, { unique: true, name: "uniq_email" });
-demo.incidents.createIndex({ location: "2dsphere" }, { name: "geo_incident" });
-demo.incidents.createIndex({ statut: 1, priorite: -1 }, { name: "idx_statut_priorite" });
-demo.complaints.createIndex({ citizenId: 1, createdAt: -1 }, { name: "idx_citoyen_date" });
-demo.complaints.createIndex({ incidentId: 1 }, { name: "idx_incident" });
-demo.complaints.createIndex({ location: "2dsphere" }, { name: "geo_complaint" });
-demo.notifications.createIndex({ userId: 1, lu: 1 }, { name: "idx_user_lu" });
-demo.events.createIndex({ type: 1, at: -1 }, { name: "idx_type_date" });
-// NB : l'index (statut, categorie, createdAt) est cree plus tard, dans requetes_metier.js,
-// pour comparer explain() avant / apres.
+// ---------- 2. Index (ceux de 02-indexes.js + deux index ajoutes pour la demonstration) ----------
+demo.users.createIndex({ email: 1 }, { unique: true });
+demo.incidents.createIndex({ location: "2dsphere" });
+demo.incidents.createIndex({ statut: 1, priorite: -1 });
+demo.complaints.createIndex({ location: "2dsphere" });
+demo.complaints.createIndex({ titre: "text", description: "text" }, { default_language: "french" });
+demo.complaints.createIndex({ statut: 1, "urgence.score": -1 });
+demo.complaints.createIndex({ citizenId: 1, createdAt: -1 });
+demo.complaints.createIndex({ incidentId: 1 }, { name: "idx_incident" });               // ajoute : jointure incident -> reclamations (Q15)
+demo.notifications.createIndex({ userId: 1, incidentId: 1, type: 1 }, { unique: true }); // comme services/notifications.js
+demo.notifications.createIndex({ userId: 1, createdAt: -1 });
+demo.events.createIndex({ type: 1, at: -1 }, { name: "idx_type_date" });                // ajoute : journal d'activite (Q21)
+// NB : l'index (statut, categorie, createdAt) est cree plus tard, dans requetes_metier.js (Q20).
 
 // ---------- 3. Generateur pseudo-aleatoire reproductible ----------
 let seed = 20262027;
@@ -104,7 +107,7 @@ const incidents = [];
 for (let i = 0; i < NB_INC; i++) {
   const q = quartiers[i % 6];
   const cat = cats[(i + Math.floor(i / 6)) % 4];
-  const statut = i % 3 === 0 ? "resolue" : (i % 3 === 1 ? "en_cours" : "en_attente");
+  const statut = i % 2 === 0 ? "resolue" : (i % 4 === 1 ? "en_cours" : "en_attente");
   const created = day(i * 1.5 | 0);
   incidents.push({
     categorie: cat, titre: titres[cat][i % 4], quartier: q.nom,
@@ -117,38 +120,50 @@ for (let i = 0; i < NB_INC; i++) {
 const incRes = demo.incidents.insertMany(incidents);
 const incIds = Object.values(incRes.insertedIds);
 
-// ---------- 6. Reclamations (40) ----------
+// ---------- 6. Reclamations (40), coherentes avec services/urgence.js et services/incidents.js ----------
 const NB_REC = 40;
 const complaints = [];
-const raisonsPool = ["mots-clés de danger", "zone à forte fréquentation", "plusieurs signalements", "catégorie sensible", "ancienneté du signalement"];
+const ADMIN_ID = admins[0]._id.toString();
+const REGLES = [
+  { type: "danger_grave", libelle: "Risque grave", detail: "electrique", points: 3 },
+  { type: "lieu_sensible", libelle: "Lieu sensible", detail: "ecole", points: 2 },
+  { type: "nuit", libelle: "Nuit ou obscurité", detail: "noir", points: 1 },
+  { type: "anciennete", libelle: "Problème ancien", detail: "depuis plusieurs jours", points: 1 },
+  { type: "personnes_vulnerables", libelle: "Personnes vulnérables", detail: "enfants", points: 1 }
+];
 for (let k = 0; k < NB_REC; k++) {
   const ii = k < NB_INC ? k : (k - NB_INC) % 8;          // les 8 premiers incidents sont les plus signales
   const inc = incidents[ii];
   const cit = citoyens[(k * 7 + 3) % citoyens.length];
-  const score = 15 + Math.floor(rnd() * 80);
-  const niveau = score >= 80 ? "critique" : score >= 60 ? "eleve" : score >= 35 ? "moyen" : "faible";
+  const raisons = [{ type: "base", libelle: "Niveau de départ", detail: "toute réclamation", points: 3 }];
+  if (inc.categorie === "eclairage" || inc.categorie === "route") raisons.push({ type: "categorie", libelle: "Catégorie sensible", detail: inc.categorie, points: 1 });
+  const nbRegles = Math.floor(rnd() * 4);
+  for (let r = 0; r < nbRegles; r++) { const g = REGLES[(k + r * 2) % REGLES.length]; if (!raisons.some(x => x.type === g.type)) raisons.push(g); }
+  const brut = raisons.reduce((t, r) => t + r.points, 0);
+  const score = Math.min(10, brut);
+  const niveau = score >= 8 ? "haute" : score >= 5 ? "moyenne" : "basse";
   const t0 = new Date(inc.createdAt.getTime() + (k < NB_INC ? 0 : (k - NB_INC + 1) * 3600000 * 5));
   const desaccord = rnd() < 0.16;
   const catIA = desaccord ? pick(cats.filter(c => c !== inc.categorie)) : inc.categorie;
   const hist = [{ statut: "en_attente", date: t0, par: "systeme" }];
-  if (inc.statut !== "en_attente") hist.push({ statut: "en_cours", date: new Date(t0.getTime() + 86400000), par: k % 2 ? "admin" : "systeme" });
-  if (inc.statut === "resolue") hist.push({ statut: "resolue", date: inc.resolvedAt, par: "admin" });
+  if (inc.statut !== "en_attente") hist.push({ statut: "en_cours", date: new Date(t0.getTime() + 86400000), par: ADMIN_ID });
+  if (inc.statut === "resolue") hist.push({ statut: "resolue", date: inc.resolvedAt, par: ADMIN_ID });
   const c = {
     citizenId: cit._id, incidentId: incIds[ii], titre: inc.titre,
     description: "Signalement n°" + (k + 1) + " : " + inc.titre.toLowerCase() + " dans le quartier " + inc.quartier + ", à traiter rapidement.",
-    categorie: inc.categorie, statut: inc.statut,
-    urgence: { score: NumberInt(score), niveau, brut: score + (k % 7), raisons: [pick(raisonsPool), pick(raisonsPool)] },
-    classificationIA: { categorie: catIA, confiance: Math.round((0.55 + rnd() * 0.44) * 100) / 100,
-      desaccord, corrigee: desaccord, categorieChoisie: inc.categorie },
-    location: inc.location, locationTexte: "Quartier " + inc.quartier, localisationApproximative: rnd() < 0.2,
-    quartier: inc.quartier, nbSignalements: NumberInt(1), historique: hist, photos: [],
-    createdAt: t0, ...(inc.statut === "resolue" ? { resolvedAt: inc.resolvedAt } : {})
+    categorie: inc.categorie, photos: [], locationTexte: "Quartier " + inc.quartier,
+    location: inc.location, localisationApproximative: false, quartier: inc.quartier,
+    urgence: { score: NumberInt(score), niveau, brut: NumberInt(brut), raisons },
+    classificationIA: { categorie: catIA, confiance: Math.round((desaccord ? 0.7 + rnd() * 0.29 : 0.55 + rnd() * 0.44) * 100) / 100,
+      desaccord, corrigee: false, categorieChoisie: inc.categorie },
+    statut: inc.statut, nbSignalements: NumberInt(1), historique: hist, evaluation: null,
+    createdAt: t0, resolvedAt: inc.statut === "resolue" ? inc.resolvedAt : null
   };
   if (inc.statut === "resolue" && k % 3 !== 2) {
     c.evaluation = { note: NumberInt(2 + Math.floor(rnd() * 4)), commentaire: pick(["Traité rapidement", "Résolu mais tardif", "Très satisfait", "Intervention correcte"]), date: new Date(inc.resolvedAt.getTime() + 86400000) };
   }
   complaints.push(c);
-  // agregats portes par l'incident
+  // agregats portes par l'incident (meme formule que services/incidents.js)
   if (!inc.citoyens.some(x => x.equals(cit._id))) inc.citoyens.push(cit._id);
   inc.nbSignalements++;
   inc.urgenceMax = Math.max(inc.urgenceMax, score);
@@ -157,31 +172,25 @@ demo.complaints.insertMany(complaints);
 incidents.forEach((inc, i) => {
   demo.incidents.updateOne({ _id: incIds[i] }, { $set: {
     citoyens: inc.citoyens, nbSignalements: NumberInt(inc.nbSignalements),
-    urgenceMax: NumberInt(inc.urgenceMax), priorite: NumberInt(inc.urgenceMax + 2 * inc.nbSignalements) } });
+    urgenceMax: NumberInt(inc.urgenceMax), priorite: NumberInt(inc.urgenceMax * 5 + inc.nbSignalements * 3) } });
 });
 
-// ---------- 7. Notifications et evenements ----------
+// ---------- 7. Notifications et evenements (types reels de l'application) ----------
 const notifs = [], events = [];
-incidents.forEach((inc, i) => {
-  if (inc.statut === "en_cours") {
-    inc.citoyens.forEach(uid => notifs.push({ userId: uid, incidentId: incIds[i], type: "changement_statut",
-      message: "L'incident « " + inc.titre + " » est pris en charge.", lu: rnd() < 0.6, createdAt: new Date(inc.createdAt.getTime() + 86400000) }));
-  }
-  if (inc.statut !== "resolue") return;
-  inc.citoyens.forEach(uid => {
-    notifs.push({ userId: uid, incidentId: incIds[i], type: "incident_resolu",
-      message: "L'incident « " + inc.titre + " » est résolu.", lu: rnd() < 0.5, createdAt: inc.resolvedAt });
-    events.push({ incidentId: incIds[i], citizenId: uid, type: "notification_envoyee", at: inc.resolvedAt });
-  });
+const vus = new Set();
+complaints.forEach(c => {
+  const cle = c.incidentId.toString();
+  events.push({ incidentId: c.incidentId, complaintId: null, citizenId: c.citizenId, type: vus.has(cle) ? "SIGNALEMENT_AJOUTE" : "INCIDENT_CREE", at: c.createdAt });
+  vus.add(cle);
 });
-complaints.forEach((c, k) => events.push({ incidentId: c.incidentId, complaintId: null, citizenId: c.citizenId, type: "reclamation_creee", at: c.createdAt }));
-// journal des connexions (volet securite)
-for (let k = 0; k < 36; k++) {
-  const u = k % 9 === 0 ? admins[k % 2] : citoyens[(k * 5) % citoyens.length];
-  const echec = (k % 4 === 0) || (k >= 30 && k < 35);
-  events.push({ incidentId: null, complaintId: null, citizenId: k >= 30 && k < 35 ? citoyens[4]._id : u._id,
-    type: echec ? "connexion_echouee" : "connexion", at: day(40 + (k / 3 | 0), 8 + (k % 10)) });
-}
+incidents.forEach((inc, i) => {
+  if (inc.statut !== "en_attente") events.push({ incidentId: incIds[i], type: "INCIDENT_EN_COURS", par: ADMIN_ID, at: new Date(inc.createdAt.getTime() + 86400000) });
+  if (inc.statut !== "resolue") return;
+  events.push({ incidentId: incIds[i], type: "INCIDENT_RESOLUE", par: ADMIN_ID, at: inc.resolvedAt });
+  inc.citoyens.forEach(uid => notifs.push({ userId: uid, incidentId: incIds[i], type: "INCIDENT_RESOLU",
+    message: "Le problème que vous avez signalé (" + inc.titre + ") est résolu. Vous pouvez évaluer la réponse reçue.",
+    lu: rnd() < 0.5, createdAt: inc.resolvedAt }));
+});
 demo.notifications.insertMany(notifs);
 demo.events.insertMany(events);
 
